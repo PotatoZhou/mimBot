@@ -1,0 +1,21 @@
+{
+  "name": "mimbot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "IM agent in one file for QQ, WeChat and WeCom",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "scripts": {
+    "start": "node --experimental-strip-types agent.ts",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  },
+  "dependencies": {}
+}
