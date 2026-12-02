@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "IM agent in one file for QQ, WeChat and WeCom",
+  "description": "IM agent with a one-file core and swappable adapters",
   "license": "MIT",
   "engines": {
     "node": ">=22.6.0"

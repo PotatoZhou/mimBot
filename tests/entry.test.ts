@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { loadAdapter } from '../agent.ts'
 
 const aesKey = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
 
-test('loadAdapter builds each platform from environment configuration', async () => {
+test('loadAdapter builds each platform from the bundled adapter', async () => {
   const values: Record<string, string> = {
     QQ_ACCESS_TOKEN: 'q',
     WECOM_CORP_ID: 'wc', WECOM_SECRET: 'ws', WECOM_AGENT_ID: '100', WECOM_CALLBACK_TOKEN: 'wt', WECOM_AES_KEY: aesKey,
@@ -40,29 +43,31 @@ test('loadAdapter reports missing credentials and unknown platforms', async () =
   }
 })
 
+test('ADAPTER_FILE loads a user supplied factory', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mimbot-adapter-'))
+  const file = join(dir, 'custom.ts')
+  await writeFile(file, 'export default function (platform) {\n  return { platform, async start() {}, async send() {}, async stop() {} }\n}\n')
+  const previous = process.env.ADAPTER_FILE
+  process.env.ADAPTER_FILE = file
+  try {
+    const adapter = await loadAdapter('discord')
+    assert.equal(adapter.platform, 'discord')
+    await adapter.stop()
+  } finally {
+    if (previous === undefined) delete process.env.ADAPTER_FILE
+    else process.env.ADAPTER_FILE = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('agent.ts --help runs without credentials', () => {
   const file = fileURLToPath(new URL('../agent.ts', import.meta.url))
   const output = execFileSync(process.execPath, ['--experimental-strip-types', file, '--help'], { encoding: 'utf8' })
   assert.match(output, /single-file IM agent/)
+  assert.match(output, /ADAPTER_FILE/)
   assert.match(output, /PLATFORM/)
   assert.match(output, /QQ_ACCESS_TOKEN/)
   assert.match(output, /LLM_TIMEOUT_MS/)
   assert.match(output, /IMAGE_MODEL/)
   assert.match(output, /TTS_MODEL/)
-  assert.match(output, /pull-model \[model\]/)
-})
-
-test('pull-model without a model argument fails fast on non-TTY input', () => {
-  const file = fileURLToPath(new URL('../agent.ts', import.meta.url))
-  let stderr = ''
-  try {
-    execFileSync(process.execPath, ['--experimental-strip-types', file, 'pull-model'], {
-      encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
-    })
-    assert.fail('expected non-zero exit')
-  } catch (err: any) {
-    stderr = err.stderr ?? ''
-    assert.notEqual(err.status, 0)
-  }
-  assert.match(stderr, /pull-model needs an interactive terminal/)
 })

@@ -5,8 +5,9 @@ import {
   BaseAdapter, WeComAdapter, WeChatCSAdapter, WeChatMPAdapter,
   decodeAESKey, decryptMessage, encryptMessage, parseXml, pkcs7Pad, pkcs7Unpad,
   sha1Signature, weComXmlToMessage, weChatXmlToMessage, xmlEscape,
-  type AdapterConfig, type UnifiedMessage,
-} from '../agent.ts'
+  type AdapterConfig,
+} from '../adapter.ts'
+import type { UnifiedMessage } from '../agent.ts'
 const key = Buffer.alloc(32, 7)
 const aesKey = key.toString('base64').replace(/=+$/, '')
 

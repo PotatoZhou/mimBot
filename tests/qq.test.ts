@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { connect } from 'node:net'
 import test from 'node:test'
-import { OneBotAdapter, oneBotEventToMessage, oneBotSendFrame } from '../agent.ts'
+import { OneBotAdapter, oneBotEventToMessage, oneBotSendFrame } from '../adapter.ts'
 test('OneBot v11 normalizes array messages and removes CQ at segments', () => {
   const event = {
     post_type: 'message', message_type: 'group', group_id: 123, user_id: 456,

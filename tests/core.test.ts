@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
-import { EventBus, PLATFORMS, PluginManager, ToolRegistry } from '../agent.ts'
+import { EventBus, PluginManager, ToolRegistry } from '../agent.ts'
+import { PLATFORMS } from '../adapter.ts'
 
 test('core dependencies stay empty and importing the kernel does not start the app', async () => {
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
