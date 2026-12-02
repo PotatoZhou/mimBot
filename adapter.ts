@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 import type { Duplex } from 'node:stream'
-import type { IAdapter, MediaPayload, PlatformName, UnifiedMessage } from './agent.ts'
+import type { IAdapter, IncomingMedia, MediaPayload, PlatformName, UnifiedMessage } from './agent.ts'
 
 export const PLATFORMS = ['qq', 'wechat_mp', 'wechat_cs', 'wecom'] as const
 
@@ -30,17 +30,42 @@ function cqText(message: string): string {
   }).trim()
 }
 
+function mediaFromPart(type: string, params: Record<string, string>): IncomingMedia | undefined {
+  if (type !== 'image' && type !== 'record') return undefined
+  const mimeType = type === 'image' ? 'image/jpeg' : 'audio/amr'
+  const url = params.url && /^https?:\/\//.test(params.url) ? params.url : undefined
+  let data: Uint8Array | undefined
+  if (params.file?.startsWith('base64://')) data = Uint8Array.from(Buffer.from(params.file.slice(9), 'base64'))
+  if (!url && !data) return undefined
+  return { kind: type === 'image' ? 'image' : 'voice', mimeType, ...(url ? { url } : {}), ...(data ? { data } : {}) }
+}
+
+function cqParts(message: string): Array<{ type: string; data: Record<string, string> }> {
+  const parts: Array<{ type: string; data: Record<string, string> }> = []
+  for (const match of message.matchAll(/\[CQ:([^,\]]+)(?:,([^\]]*))?\]/g)) {
+    const data: Record<string, string> = {}
+    for (const pair of (match[2] ?? '').split(',')) {
+      const index = pair.indexOf('=')
+      if (index > 0) data[pair.slice(0, index)] = pair.slice(index + 1)
+    }
+    parts.push({ type: match[1], data })
+  }
+  return parts
+}
+
 export function oneBotEventToMessage(event: any): UnifiedMessage | undefined {
   if (event?.post_type !== 'message' || !['private', 'group'].includes(event.message_type)) return
-  const text = Array.isArray(event.message)
-    ? event.message.filter((part: any) => part.type === 'text').map((part: any) => part.data?.text ?? '').join('').trim()
-    : cqText(String(event.message ?? ''))
-  if (!text) return
+  const parts: Array<{ type: string; data: Record<string, string> }> = Array.isArray(event.message)
+    ? event.message.map((part: any) => ({ type: String(part?.type ?? ''), data: (part?.data ?? {}) as Record<string, string> }))
+    : cqParts(String(event.message ?? ''))
+  const text = parts.filter(part => part.type === 'text').map(part => String(part.data.text ?? '')).join('').trim()
+  const media = parts.map(part => mediaFromPart(part.type, part.data)).filter((item): item is IncomingMedia => Boolean(item))
+  if (!text && !media.length) return
   const isGroup = event.message_type === 'group'
   return {
     platform: 'qq', chatId: String(isGroup ? event.group_id : event.user_id), isGroup,
     senderId: String(event.user_id), senderName: event.nickname ?? event.sender?.nickname,
-    text, raw: event, messageId: String(event.message_id),
+    text, raw: event, messageId: String(event.message_id), ...(media.length ? { media } : {}),
   }
 }
 
@@ -249,10 +274,10 @@ export class OneBotAdapter implements IAdapter {
     })
   }
 
-  async send(chatId: string, text: string): Promise<void> {
+  private sendMessage(chatId: string, message: string): Promise<void> {
     const socket = this.chatSockets.get(chatId) ?? (this.sockets.values().next().value as Duplex | undefined)
     if (!socket) throw new Error('No OneBot protocol endpoint connected')
-    const frame = oneBotSendFrame(this.routes.get(socket)?.get(chatId) ?? 'private', chatId, text)
+    const frame = oneBotSendFrame(this.routes.get(socket)?.get(chatId) ?? 'private', chatId, message)
     const echo = frame.echo as string
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -262,6 +287,19 @@ export class OneBotAdapter implements IAdapter {
       this.pending.set(echo, { resolve, reject, timer })
       socket.write(encodeFrame(JSON.stringify(frame)))
     })
+  }
+
+  async send(chatId: string, text: string): Promise<void> {
+    await this.sendMessage(chatId, text)
+  }
+
+  async sendMedia(chatId: string, media: MediaPayload, _replyTo?: string): Promise<void> {
+    if (!media.data?.byteLength) throw new Error('OneBot media has no data')
+    const base64 = Buffer.from(media.data).toString('base64')
+    const segment = media.kind === 'image'
+      ? `[CQ:image,file=base64://${base64}]`
+      : `[CQ:record,file=base64://${base64}]`
+    await this.sendMessage(chatId, segment)
   }
 
   address(): { port: number } {
@@ -399,23 +437,37 @@ export function xmlEscape(value: string): string {
     .replace(/"/g, '&quot;').replace(/'/g, '&apos;')
 }
 
-export function weComXmlToMessage(xml: string): UnifiedMessage | undefined {
+export function xmlVoiceUrl(data: Record<string, string>, domain: string, path: string, token: string): string | undefined {
+  if (data.MsgType !== 'voice' || !data.MediaId) return undefined
+  return `${domain}${path}?access_token=${encodeURIComponent(token)}&media_id=${encodeURIComponent(data.MediaId)}`
+}
+
+function xmlMedia(data: Record<string, string>, voiceUrl?: string): IncomingMedia[] {
+  const media: IncomingMedia[] = []
+  if (data.MsgType === 'image' && data.PicUrl) media.push({ kind: 'image', mimeType: 'image/jpeg', url: data.PicUrl })
+  if (data.MsgType === 'voice' && voiceUrl) media.push({ kind: 'voice', mimeType: 'audio/amr', url: voiceUrl })
+  return media
+}
+
+export function weComXmlToMessage(xml: string, voiceUrl?: string): UnifiedMessage | undefined {
   const data = parseXml(xml)
-  if (data.MsgType !== 'text' || !data.Content) return
+  const media = xmlMedia(data, voiceUrl)
+  if (!data.Content && !media.length) return
   return {
     platform: 'wecom', chatId: data.FromUserName, isGroup: false,
-    senderId: data.FromUserName, senderName: undefined, text: data.Content,
-    raw: xml, messageId: data.MsgId ?? `${data.CreateTime}:${data.FromUserName}`,
+    senderId: data.FromUserName, senderName: undefined, text: data.Content ?? '',
+    raw: xml, messageId: data.MsgId ?? `${data.CreateTime}:${data.FromUserName}`, ...(media.length ? { media } : {}),
   }
 }
 
-export function weChatXmlToMessage(xml: string, platform: 'wechat_mp' | 'wechat_cs'): UnifiedMessage | undefined {
+export function weChatXmlToMessage(xml: string, platform: 'wechat_mp' | 'wechat_cs', voiceUrl?: string): UnifiedMessage | undefined {
   const data = parseXml(xml)
-  if (data.MsgType !== 'text' || !data.Content) return
+  const media = xmlMedia(data, voiceUrl)
+  if (!data.Content && !media.length) return
   return {
     platform, chatId: data.FromUserName, isGroup: false,
-    senderId: data.FromUserName, senderName: undefined, text: data.Content,
-    raw: xml, messageId: data.MsgId ?? `${data.CreateTime}:${data.FromUserName}`,
+    senderId: data.FromUserName, senderName: undefined, text: data.Content ?? '',
+    raw: xml, messageId: data.MsgId ?? `${data.CreateTime}:${data.FromUserName}`, ...(media.length ? { media } : {}),
   }
 }
 
@@ -600,7 +652,8 @@ export abstract class BaseAdapter implements IAdapter {
     const upload = this.mediaUploadUrl(msgtype)
     const sendUrl = this.mediaSendUrl()
     if (!upload || !sendUrl) throw new Error('Media is not supported on this adapter')
-    const filename = msgtype === 'image' ? 'image.png' : 'voice.mp3'
+    const extension = media.mimeType.includes('png') ? 'png' : media.mimeType.includes('mpeg') ? 'mp3' : 'bin'
+    const filename = msgtype === 'image' ? `image.${extension}` : `voice.${extension}`
     const mediaId = await this.uploadMedia(upload, msgtype, media.data, filename, token)
     await this.postJson(sendUrl, this.mediaSendBody(chatId, msgtype, mediaId), token)
   }
@@ -644,7 +697,12 @@ export class WeComAdapter extends BaseAdapter {
     const encrypted = parseXml(xml).Encrypt
     if (!encrypted) throw new CallbackError(400, 'Missing Encrypt field')
     this.verify(query, encrypted)
-    return weComXmlToMessage(this.decrypt(encrypted))
+    const plain = this.decrypt(encrypted)
+    const data = parseXml(plain)
+    const voiceUrl = data.MsgType === 'voice'
+      ? xmlVoiceUrl(data, 'https://qyapi.weixin.qq.com', '/cgi-bin/media/get', await this.requireToken())
+      : undefined
+    return weComXmlToMessage(plain, voiceUrl)
   }
 
   protected requireToken(): Promise<string> {
@@ -664,6 +722,7 @@ export class WeComAdapter extends BaseAdapter {
 
 export class WeChatMPAdapter extends BaseAdapter {
   readonly platform = 'wechat_mp' as const
+  protected voiceRequiresAmr = true
   protected mediaUploadUrl(type: string): string {
     return 'https://api.weixin.qq.com/cgi-bin/media/upload'
   }
@@ -695,7 +754,11 @@ export class WeChatMPAdapter extends BaseAdapter {
     } else {
       this.verifyPlain(query)
     }
-    return weChatXmlToMessage(plain, 'wechat_mp')
+    const data = parseXml(plain)
+    const voiceUrl = data.MsgType === 'voice'
+      ? xmlVoiceUrl(data, 'https://api.weixin.qq.com', '/cgi-bin/media/get', await this.requireToken())
+      : undefined
+    return weChatXmlToMessage(plain, 'wechat_mp', voiceUrl)
   }
 
   protected requireToken(): Promise<string> {
@@ -730,8 +793,11 @@ export class WeChatCSAdapter extends BaseAdapter {
     this.verify(query, encrypted)
     const plain = this.decrypt(encrypted)
     const event = parseXml(plain)
-    if (event.MsgType === 'text') {
-      const msg = weChatXmlToMessage(plain, 'wechat_cs')
+    if (event.MsgType === 'text' || event.MsgType === 'image' || event.MsgType === 'voice') {
+      const voiceUrl = event.MsgType === 'voice'
+        ? xmlVoiceUrl(event, 'https://qyapi.weixin.qq.com', '/cgi-bin/kf/media/get', await this.requireToken())
+        : undefined
+      const msg = weChatXmlToMessage(plain, 'wechat_cs', voiceUrl)
       return msg ? [msg] : []
     }
     if (event.Event !== 'kf_msg_or_event') return []
@@ -744,11 +810,25 @@ export class WeChatCSAdapter extends BaseAdapter {
         ...(cursor ? { cursor } : {}), token: event.Token, open_kfid: event.OpenKfId, limit: 1000,
       }, token)
       for (const item of data.msg_list ?? []) {
-        if (item.origin !== 3 || item.msgtype !== 'text') continue
+        if (item.origin !== 3) continue
+        const media: IncomingMedia[] = []
+        if (item.msgtype === 'image') {
+          const url = item.pic_url ?? (item.media_id
+            ? `https://qyapi.weixin.qq.com/cgi-bin/kf/media/get?access_token=${encodeURIComponent(token)}&media_id=${encodeURIComponent(item.media_id)}`
+            : undefined)
+          if (url) media.push({ kind: 'image', mimeType: 'image/jpeg', url })
+        }
+        if (item.msgtype === 'voice' && item.media_id) {
+          media.push({
+            kind: 'voice', mimeType: 'audio/amr',
+            url: `https://qyapi.weixin.qq.com/cgi-bin/kf/media/get?access_token=${encodeURIComponent(token)}&media_id=${encodeURIComponent(item.media_id)}`,
+          })
+        }
+        if (item.msgtype !== 'text' && !media.length) continue
         messages.push({
           platform: 'wechat_cs', chatId: item.external_userid, isGroup: false,
-          senderId: item.external_userid, senderName: undefined, text: item.text.content,
-          raw: item, messageId: item.msgid,
+          senderId: item.external_userid, senderName: undefined, text: item.text?.content ?? '',
+          raw: item, messageId: item.msgid, ...(media.length ? { media } : {}),
         })
       }
       cursor = data.next_cursor ?? ''

@@ -198,3 +198,36 @@ test('OneBotAdapter validates configuration and exposes lifecycle methods', asyn
   assert.equal(adapter.platform, 'qq')
   await adapter.stop()
 })
+
+test('OneBot events keep image and record segments as inbound media', () => {
+  const event = {
+    post_type: 'message', message_type: 'group', group_id: 123, user_id: 456, message_id: 9,
+    message: '[CQ:image,file=base64://AQID] [CQ:text,text=look]',
+  }
+  const msg = oneBotEventToMessage(event)
+  assert.equal(msg?.text, 'look')
+  assert.equal(msg?.media?.[0].kind, 'image')
+  assert.deepEqual([...(msg?.media?.[0].data ?? [])], [1, 2, 3])
+  const record = oneBotEventToMessage({
+    ...event,
+    message: [{ type: 'record', data: { url: 'https://example.test/voice.amr' } }],
+  })
+  assert.equal(record?.text, '')
+  assert.equal(record?.media?.[0].kind, 'voice')
+  assert.equal(record?.media?.[0].url, 'https://example.test/voice.amr')
+})
+
+test('OneBotAdapter sends images and records as CQ segments', async () => {
+  const adapter = new OneBotAdapter({ host: '127.0.0.1', port: 0, accessToken: 'secret' }) as any
+  const writes: string[] = []
+  const socket = { write: (frame: Buffer) => writes.push(frame.toString()) }
+  adapter.chatSockets.set('123', socket)
+  adapter.routes.set(socket, new Map([['123', 'group']]))
+  const sending = adapter.sendMedia('123', { kind: 'image', data: new Uint8Array([1, 2, 3]), mimeType: 'image/png' })
+  await new Promise(resolve => setTimeout(resolve, 5))
+  const frame = JSON.parse(writes[0].slice(2))
+  assert.equal(frame.action, 'send_group_msg')
+  assert.match(frame.params.message, /^\[CQ:image,file=base64:\/\/AQID\]$/)
+  adapter.pending.get(frame.echo).resolve({})
+  await sending
+})

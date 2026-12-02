@@ -275,7 +275,7 @@ test('WeCom voice degrades to a file message because AMR cannot be transcoded', 
   assert.deepEqual(calls[2].body, { touser: 'user1', agentid: 100, msgtype: 'file', file: { media_id: 'MID' } })
 })
 
-test('WeChat MP voice uploads as voice and sends a voice customer-service message', async () => {
+test('WeChat MP voice degrades to a file message', async () => {
   const calls: Array<{ url: string; body?: any }> = []
   const fetcher: typeof fetch = async (input, init) => {
     calls.push({ url: String(input), body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined })
@@ -285,8 +285,8 @@ test('WeChat MP voice uploads as voice and sends a voice customer-service messag
   }
   const adapter = new WeChatMPAdapter({ token: 't', encodingAESKey: aesKey, receiveId: 'appid', secret: 's' }, fetcher)
   await adapter.sendMedia('open1', { kind: 'voice', data: AUDIO_BYTES, mimeType: 'audio/mpeg' })
-  assert.match(calls[1].url, /media\/upload\?access_token=token&type=voice/)
-  assert.deepEqual(calls[2].body, { touser: 'open1', msgtype: 'voice', voice: { media_id: 'MID' } })
+  assert.match(calls[1].url, /media\/upload\?access_token=token&type=file/)
+  assert.deepEqual(calls[2].body, { touser: 'open1', msgtype: 'file', file: { media_id: 'MID' } })
 })
 
 test('WeChat CS voice degrades to a file message on the kf API', async () => {
@@ -398,5 +398,18 @@ test('WeChat CS keeps collected messages and advances the cursor at the 100-page
   } finally {
     console.error = originalError
   }
+})
+
+test('WeCom callbacks keep image and voice media', () => {
+  const image = weComXmlToMessage('<xml><MsgType>image</MsgType><FromUserName>u1</FromUserName><PicUrl>https://example.test/p.png</PicUrl></xml>')
+  assert.equal(image?.text, '')
+  assert.equal(image?.media?.[0].kind, 'image')
+  assert.equal(image?.media?.[0].url, 'https://example.test/p.png')
+  const voice = weComXmlToMessage(
+    '<xml><MsgType>voice</MsgType><FromUserName>u1</FromUserName><MediaId>MID</MediaId></xml>',
+    'https://qyapi.weixin.qq.com/cgi-bin/media/get?media_id=MID',
+  )
+  assert.equal(voice?.media?.[0].kind, 'voice')
+  assert.match(voice?.media?.[0].url ?? '', /media_id=MID/)
 })
 

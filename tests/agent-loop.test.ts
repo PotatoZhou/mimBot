@@ -6,6 +6,8 @@ import {
   type IAdapter, type LLMMessage, type UnifiedMessage,
 } from '../agent.ts'
 
+process.env.MEMORY_BACKEND = 'none'
+
 function message(chatId = 'chat', text = 'hello'): UnifiedMessage {
   return {
     platform: 'qq', chatId, isGroup: false, senderId: 'u1',
@@ -194,7 +196,7 @@ test('handleMessage swallows agentLoop failures and tells the user instead of cr
       name: 'echo', description: 'Echo', parameters: { type: 'object', properties: {} },
       execute: async () => 'again',
     })
-    await handleMessage(message(), adapter(sent), runtime) // must not throw
+    await handleMessage(message(), adapter(sent), runtime)
     assert.match(sent[0]?.[1] ?? '', /Internal error/)
     const history = runtime.histories.get('qq:chat') ?? []
     const pending = new Set<string>()
@@ -321,7 +323,7 @@ test('history is capped by maxHistoryMessages while keeping the system prompt', 
     for (let i = 0; i < 4; i++) await handleMessage(message('cap', `msg ${i}`), adapter(), runtime)
     const history = runtime.histories.get('qq:cap') ?? []
     assert.equal(history[0].role, 'system')
-    assert.ok(history.length <= 7) // cap + at most one trailing exchange
+    assert.ok(history.length <= 7)
     assert.ok(history.length > 3)
   } finally {
     await close(server)

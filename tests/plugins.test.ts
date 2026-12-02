@@ -52,7 +52,7 @@ test('ToolAuditPlugin records tool names, argument keys, duration, and result le
   const output = logs.join('\n')
   assert.match(output, /read_file/)
   assert.match(output, /args=\{path\}/)
-  assert.doesNotMatch(output, /"a"/) // argument values must not reach the log
+  assert.doesNotMatch(output, /"a"/)
   assert.match(output, /ms/)
   assert.match(output, /4/)
 })

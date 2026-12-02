@@ -42,6 +42,13 @@ function isInside(root: string, target: string): boolean {
 export type PlatformName = string
 export type EventName = 'message.incoming' | 'message.outgoing' | 'tool.before' | 'tool.after'
 
+export interface IncomingMedia {
+  kind: 'image' | 'voice'
+  mimeType: string
+  data?: Uint8Array
+  url?: string
+}
+
 export interface UnifiedMessage {
   platform: PlatformName
   chatId: string
@@ -51,6 +58,7 @@ export interface UnifiedMessage {
   text: string
   raw: unknown
   messageId: string
+  media?: IncomingMedia[]
 }
 
 export interface MediaPayload {
@@ -106,7 +114,7 @@ export interface Plugin {
 
 export interface LLMMessage {
   role: 'system' | 'user' | 'assistant' | 'tool'
-  content: string | null
+  content: string | null | unknown[]
   tool_calls?: ToolCall[]
   tool_call_id?: string
 }
@@ -362,6 +370,222 @@ async function handleMessageNow(msg: UnifiedMessage, adapter: IAdapter, runtime:
   }
 }
 
+const MAX_INBOUND_MEDIA_BYTES = 20_000_000
+
+async function mediaBytes(media: IncomingMedia): Promise<Uint8Array | undefined> {
+  if (media.data) return media.data
+  if (!media.url) return undefined
+  try {
+    const resp = await fetch(media.url, { signal: AbortSignal.timeout(envInt('MEDIA_DOWNLOAD_TIMEOUT_MS', 30_000, 1)) })
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+    if (Number(resp.headers.get('content-length') ?? 0) > MAX_INBOUND_MEDIA_BYTES) throw new Error('media too large')
+    const bytes = new Uint8Array(await resp.arrayBuffer())
+    if (bytes.byteLength > MAX_INBOUND_MEDIA_BYTES) throw new Error('media too large')
+    return bytes
+  } catch (err) {
+    log('warn', 'inbound media download failed', { error: String(err instanceof Error ? err.message : err) })
+    return undefined
+  }
+}
+
+async function transcribeVoice(media: IncomingMedia, bytes: Uint8Array): Promise<string> {
+  const baseUrl = (process.env.STT_BASE_URL ?? process.env.LLM_BASE_URL ?? '').replace(/\/$/, '')
+  const apiKey = process.env.STT_API_KEY ?? process.env.LLM_API_KEY ?? ''
+  if (!baseUrl || !apiKey) throw new Error('STT provider URL/key is not configured')
+  const buffer = new ArrayBuffer(bytes.byteLength)
+  new Uint8Array(buffer).set(bytes)
+  const form = new FormData()
+  form.append('model', process.env.STT_MODEL!)
+  form.append('file', new Blob([buffer], { type: media.mimeType }), media.mimeType.includes('mpeg') ? 'voice.mp3' : 'voice.wav')
+  const resp = await fetch(`${baseUrl}/audio/transcriptions`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${apiKey}` },
+    body: form,
+    signal: AbortSignal.timeout(envInt('STT_TIMEOUT_MS', 120_000, 1)),
+  })
+  if (!resp.ok) throw new Error(`STT HTTP ${resp.status}: ${(await resp.text()).slice(0, 300)}`)
+  const data: any = await resp.json()
+  return typeof data.text === 'string' ? data.text.trim() : ''
+}
+
+async function prepareInbound(msg: UnifiedMessage): Promise<{ text: string; images: unknown[]; vision: boolean }> {
+  const texts = [msg.text]
+  const images: unknown[] = []
+  for (const media of msg.media ?? []) {
+    const bytes = await mediaBytes(media)
+    if (!bytes) continue
+    if (media.kind === 'voice') {
+      if (!process.env.STT_MODEL) {
+        log('warn', 'inbound voice skipped: STT_MODEL is not configured')
+        continue
+      }
+      try {
+        const text = await transcribeVoice(media, bytes)
+        if (text) texts.push(text)
+      } catch (err) {
+        log('warn', 'voice transcription failed', { error: String(err instanceof Error ? err.message : err) })
+      }
+    } else {
+      if (!process.env.VISION_MODEL) {
+        log('warn', 'inbound image skipped: VISION_MODEL is not configured')
+        continue
+      }
+      images.push({
+        type: 'image_url',
+        image_url: { url: `data:${media.mimeType};base64,${Buffer.from(bytes).toString('base64')}` },
+      })
+    }
+  }
+  return { text: texts.filter(Boolean).join('\n'), images, vision: images.length > 0 }
+}
+
+interface MemoryEntry {
+  user: string
+  text: string
+  at: number
+}
+
+const MEMORY_LIMIT = 1000
+let localMemoryCache: MemoryEntry[] | undefined
+
+function memoryEnabled(): boolean {
+  return process.env.MEMORY_BACKEND !== 'none'
+}
+
+function memoryUser(msg: UnifiedMessage): string {
+  return `${msg.platform}:${msg.senderId}`
+}
+
+function memoryFile(): string {
+  return process.env.MEMORY_FILE ?? '.mimbot-memory.json'
+}
+
+function memoryTopK(): number {
+  return envInt('MEMORY_TOP_K', 5, 1, 50)
+}
+
+async function localMemory(): Promise<MemoryEntry[]> {
+  if (localMemoryCache) return localMemoryCache
+  try {
+    const data: unknown = JSON.parse(await readFile(memoryFile(), 'utf8'))
+    localMemoryCache = Array.isArray(data)
+      ? data.filter((item: any) => item && typeof item.text === 'string' && typeof item.user === 'string' && typeof item.at === 'number').slice(-MEMORY_LIMIT)
+      : []
+  } catch {
+    localMemoryCache = []
+  }
+  return localMemoryCache
+}
+
+function recallLocal(user: string, query: string, topK: number, entries: MemoryEntry[]): string[] {
+  const mine = entries.filter(entry => entry.user === user)
+  const words = new Set(query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(word => word.length >= 2))
+  const ranked = mine.map(entry => {
+    const text = entry.text.toLowerCase()
+    let score = 0
+    for (const word of words) if (text.includes(word)) score++
+    return { entry, score }
+  }).filter(item => item.score > 0)
+  ranked.sort((a, b) => b.score - a.score || b.entry.at - a.entry.at)
+  const picked = ranked.length ? ranked.slice(0, topK).map(item => item.entry) : mine.slice(-topK)
+  return picked.map(entry => entry.text)
+}
+
+interface MemosConfig {
+  base: string
+  key?: string
+  cube?: string
+  cloud: boolean
+}
+
+function memosConfig(): MemosConfig | undefined {
+  const key = process.env.MEMOS_API_KEY
+  if (!key && !process.env.MEMOS_BASE_URL && process.env.MEMORY_BACKEND !== 'memos') return undefined
+  const fallback = key ? 'https://memos.memtensor.cn/api/openmem/v1' : 'http://localhost:8000/product'
+  return {
+    base: (process.env.MEMOS_BASE_URL ?? fallback).replace(/\/$/, ''),
+    key, cube: process.env.MEMOS_CUBE_ID, cloud: Boolean(key),
+  }
+}
+
+function memosHeaders(config: MemosConfig): Record<string, string> {
+  return { 'content-type': 'application/json', ...(config.key ? { authorization: `Token ${config.key}` } : {}) }
+}
+
+function extractTexts(value: unknown, out: string[] = []): string[] {
+  if (typeof value === 'string') {
+    if (value.trim()) out.push(value.trim())
+    return out
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) extractTexts(item, out)
+    return out
+  }
+  if (value && typeof value === 'object') {
+    for (const [key, item] of Object.entries(value)) {
+      if (['memory', 'memories', 'content', 'text', 'value', 'fact'].includes(key)) extractTexts(item, out)
+      else if (item && typeof item === 'object') extractTexts(item, out)
+    }
+  }
+  return out
+}
+
+async function memosSearch(config: MemosConfig, user: string, query: string): Promise<string[]> {
+  const body = config.cloud
+    ? { query, user_id: user }
+    : { query, user_id: user, ...(config.cube ? { readable_cube_ids: [config.cube] } : {}) }
+  const resp = await fetch(`${config.base}/${config.cloud ? 'search/memory' : 'search'}`, {
+    method: 'POST', headers: memosHeaders(config), body: JSON.stringify(body),
+    signal: AbortSignal.timeout(envInt('MEMOS_TIMEOUT_MS', 30_000, 1)),
+  })
+  if (!resp.ok) throw new Error(`MemOS search HTTP ${resp.status}: ${(await resp.text()).slice(0, 300)}`)
+  return extractTexts(await resp.json()).slice(0, memoryTopK())
+}
+
+async function memosAdd(config: MemosConfig, user: string, conversation: string, userText: string, reply: string): Promise<void> {
+  const messages = [{ role: 'user', content: userText }, { role: 'assistant', content: reply }]
+  const body = config.cloud
+    ? { user_id: user, conversation_id: conversation, messages }
+    : { user_id: user, messages, async_mode: 'sync', ...(config.cube ? { writable_cube_ids: [config.cube] } : {}) }
+  const resp = await fetch(`${config.base}/${config.cloud ? 'add/message' : 'add'}`, {
+    method: 'POST', headers: memosHeaders(config), body: JSON.stringify(body),
+    signal: AbortSignal.timeout(envInt('MEMOS_TIMEOUT_MS', 30_000, 1)),
+  })
+  if (!resp.ok) throw new Error(`MemOS add HTTP ${resp.status}: ${(await resp.text()).slice(0, 300)}`)
+}
+
+async function recallMemory(msg: UnifiedMessage): Promise<string[]> {
+  if (!memoryEnabled()) return []
+  try {
+    const config = memosConfig()
+    if (config) return await memosSearch(config, memoryUser(msg), msg.text)
+    const entries = await localMemory()
+    return recallLocal(memoryUser(msg), msg.text, memoryTopK(), entries)
+  } catch (err) {
+    log('warn', 'memory recall failed', { error: String(err instanceof Error ? err.message : err) })
+    return []
+  }
+}
+
+async function recordMemory(msg: UnifiedMessage, reply: string): Promise<void> {
+  if (!memoryEnabled()) return
+  const user = memoryUser(msg)
+  const conversation = `${msg.platform}:${msg.chatId}`
+  try {
+    const config = memosConfig()
+    if (config) {
+      await memosAdd(config, user, conversation, msg.text, reply)
+      return
+    }
+    const entries = await localMemory()
+    entries.push({ user, text: msg.text, at: Date.now() }, { user, text: reply, at: Date.now() })
+    localMemoryCache = entries.slice(-MEMORY_LIMIT)
+    await writeFile(memoryFile(), JSON.stringify(localMemoryCache, null, 2))
+  } catch (err) {
+    log('warn', 'memory write failed', { error: String(err instanceof Error ? err.message : err) })
+  }
+}
+
 export async function agentLoop(msg: UnifiedMessage, adapter: IAdapter, runtime: AgentRuntime): Promise<void> {
   const key = `${msg.platform}:${msg.chatId}`
   let history = runtime.histories.get(key)
@@ -369,17 +593,30 @@ export async function agentLoop(msg: UnifiedMessage, adapter: IAdapter, runtime:
     history = [{ role: 'system', content: `You are an assistant running on ${msg.platform}. Keep replies concise for IM reading and do not use Markdown tables.` }]
     runtime.histories.set(key, history)
   }
-  history.push({ role: 'user', content: msg.text })
+  const prepared = await prepareInbound(msg)
+  const memories = await recallMemory(msg)
+  if (memories.length) {
+    history.splice(1, 0, { role: 'system', content: `Relevant memories:\n${memories.map(item => `- ${item}`).join('\n')}` })
+  }
+  history.push({
+    role: 'user',
+    content: prepared.images.length ? [{ type: 'text', text: prepared.text }, ...prepared.images] : prepared.text,
+  })
   const maxRounds = runtime.config.maxRounds ?? 20
   const maxHistory = runtime.config.maxHistoryMessages ?? Number(process.env.MAX_HISTORY_MESSAGES ?? 40)
   let resp: LLMResponse | undefined
   for (let round = 0; round < maxRounds; round++) {
     trimHistory(history, maxHistory)
-    resp = await callLLMWithRetry(history, runtime.tools.toOpenAITools(), runtime.config)
+    resp = await callLLMWithRetry(history, runtime.tools.toOpenAITools(), prepared.vision && process.env.VISION_MODEL
+      ? { ...runtime.config, model: process.env.VISION_MODEL }
+      : runtime.config)
     history.push({ role: 'assistant', content: resp.content, tool_calls: resp.toolCalls })
     if (!resp.toolCalls.length) {
       const out = await runtime.bus.emit('message.outgoing', resp.content)
-      if (out !== false && typeof out === 'string' && out) await adapter.send(msg.chatId, out, msg.messageId)
+      if (out !== false && typeof out === 'string' && out) {
+        await adapter.send(msg.chatId, out, msg.messageId)
+        await recordMemory(msg, out)
+      }
       return
     }
     const results = await Promise.all(resp.toolCalls.map(async call => {
@@ -958,6 +1195,16 @@ Environment:
   LLM_MODEL          Model name (default deepseek-chat)
   LLM_TIMEOUT_MS     Request timeout in ms (default 120000)
   LLM_RETRIES        Retries (default 3)
+  STT_MODEL          Enables inbound voice transcription; STT_BASE_URL/STT_API_KEY optional
+  STT_TIMEOUT_MS     Transcription timeout in ms (default 120000)
+  VISION_MODEL       Model used for turns with inbound images
+  MEMORY_BACKEND     local (default), memos, or none
+  MEMORY_FILE        Local memory JSON (default .mimbot-memory.json)
+  MEMORY_TOP_K       Recalled memories (default 5)
+  MEMOS_BASE_URL     MemOS base URL; enables MemOS when set
+  MEMOS_API_KEY      MemOS Cloud key; without it the self-hosted API is used
+  MEMOS_CUBE_ID      Self-hosted memory cube id
+  MEMOS_TIMEOUT_MS   MemOS timeout in ms (default 30000)
   LOG_LEVEL          debug | info | warn | error (default info)
   LOG_FORMAT         json for single-line JSON logs (default human readable)
   MAX_HISTORY_MESSAGES  Per-chat history cap (default 40)

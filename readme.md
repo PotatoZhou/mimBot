@@ -11,7 +11,7 @@
 
 </div>
 
-mimbot 是 IM agent。核心在 `agent.ts`，内置平台在 `adapter.ts`，没有构建步骤和运行时依赖。它接收消息，调用 OpenAI 兼容模型，再把回复发回同一个会话。
+mimbot 是 IM agent。核心在 `agent.ts`，内置平台在 `adapter.ts`，没有构建步骤和运行时依赖。它收发文本、语音和图片，调用 OpenAI 兼容模型，并保存长期记忆。
 
 ## 快速开始
 
@@ -50,9 +50,23 @@ node --experimental-strip-types agent.ts
 ## 能做什么
 
 - 从 adapter 接收统一消息，把回复发回原会话。
+- 语音转写成文本，图片交给视觉模型；也能生成并发送图片和语音。
+- 按发信人保存长期记忆，每轮回复前召回相关记忆。
 - 让模型调用工具：联网搜索、HTTP GET、读写文件、白名单命令、主动发消息。
 - 同一会话的消息串行处理，聊天历史按完整问答裁剪。
 - 内置重试、日志、`/healthz` 健康检查和优雅退出。
+
+### 语音和图片
+
+入站媒体由 adapter 放进 `UnifiedMessage.media`。设置 `STT_MODEL` 后，语音通过 `/audio/transcriptions` 转成文本；设置 `VISION_MODEL` 后，图片以 data URL 随本轮消息进入模型，本轮改用该模型。两者没设置时只记日志并跳过媒体，文本照常处理。
+
+出站用 `generate_image` 和 `generate_tts` 工具，分别由 `IMAGE_MODEL` 和 `TTS_MODEL` 开启。QQ 用 OneBot 的 base64 段发送；微信系语音统一降级为文件。
+
+### 记忆
+
+默认用本地 JSON 文件 `.mimbot-memory.json`，可用 `MEMORY_FILE` 改路径，最多保留 1000 条。召回按关键词重合度加时间排序，取前 `MEMORY_TOP_K` 条，作为一条 system 消息插入历史。写入发生在成功回复之后，内容是用户消息和助手回复。记忆按 `platform:senderId` 隔离；设置 `MEMORY_BACKEND=none` 关闭。
+
+设置 `MEMOS_BASE_URL` 后改用 MemOS REST：有 `MEMOS_API_KEY` 时走云 API 的 `/search/memory` 和 `/add/message`，没有 key 时走自托管的 `/search` 和 `/add`，可用 `MEMOS_CUBE_ID` 指定 cube。搜索和写入失败只记日志，不影响回复。
 
 ## 平台
 
@@ -101,7 +115,7 @@ node --experimental-strip-types agent.ts
 
 工厂收到 `platform` 和 `env`，返回 `IAdapter`。`ADAPTER_FILE` 按当前工作目录解析；不设置时加载 `agent.ts` 同目录的 `adapter.ts`。外部 adapter 可以自己 `npm install` SDK，mimbot 本身仍然零运行时依赖。
 
-`IAdapter` 必须有 `platform`、`start(onMsg)`、`send(chatId, text, replyTo?)`、`stop()`，可选 `sendMedia(chatId, media, replyTo?)`。`onMsg` 收到 `UnifiedMessage`：`platform`、`chatId`、`isGroup`、`senderId`、`senderName?`、`text`、`raw`、`messageId`。
+`IAdapter` 必须有 `platform`、`start(onMsg)`、`send(chatId, text, replyTo?)`、`stop()`，可选 `sendMedia(chatId, media, replyTo?)`。`onMsg` 收到 `UnifiedMessage`：`platform`、`chatId`、`isGroup`、`senderId`、`senderName?`、`text`、`raw`、`messageId`、`media?`。媒体项是 `{ kind, mimeType, data?, url? }`。
 
 ## 配置
 
@@ -116,6 +130,16 @@ node --experimental-strip-types agent.ts
 | `LLM_MODEL` | 默认 `deepseek-chat` |
 | `LLM_TIMEOUT_MS` | 请求超时，默认 `120000` |
 | `LLM_RETRIES` | 重试次数，默认 `3` |
+| `STT_MODEL` | 设置后启用语音转写；`STT_BASE_URL`、`STT_API_KEY` 可选 |
+| `STT_TIMEOUT_MS` | 转写超时，默认 `120000` |
+| `VISION_MODEL` | 有入站图片时使用的模型 |
+| `MEMORY_BACKEND` | `local`（默认）、`memos` 或 `none` |
+| `MEMORY_FILE` | 本地记忆文件，默认 `.mimbot-memory.json` |
+| `MEMORY_TOP_K` | 召回条数，默认 `5` |
+| `MEMOS_BASE_URL` | MemOS 地址；设置后启用 MemOS |
+| `MEMOS_API_KEY` | MemOS Cloud key；缺省走自托管接口 |
+| `MEMOS_CUBE_ID` | 自托管 cube id |
+| `MEMOS_TIMEOUT_MS` | MemOS 超时，默认 `30000` |
 | `LOG_LEVEL` | `debug`、`info`、`warn`、`error` |
 | `LOG_FORMAT` | `json` 输出单行 JSON |
 | `MAX_HISTORY_MESSAGES` | 每个会话的历史上限，默认 `40` |
@@ -151,7 +175,7 @@ MIT。见 `package.json`。
 
 </div>
 
-mimbot is an IM agent. The core is `agent.ts` and the bundled platforms are in `adapter.ts`. There is no build step and no runtime dependency. It receives messages, calls an OpenAI-compatible model, and sends replies back to the same chat.
+mimbot is an IM agent. The core is `agent.ts` and the bundled platforms are in `adapter.ts`. There is no build step and no runtime dependency. It handles text, voice, and images, calls OpenAI-compatible models, and keeps long-term memory.
 
 ## Quick start
 
@@ -190,9 +214,23 @@ Any OpenAI-compatible `/v1` endpoint works the same way.
 ## What it does
 
 - Receives unified messages from adapters and replies in the same chat.
+- Transcribes voice to text, passes images to a vision model, and can generate and send both.
+- Keeps long-term memory per sender and recalls relevant entries before each reply.
 - Gives the model tools: web search, HTTP GET, file read/write, allowlisted commands, and proactive send.
 - Serializes messages per chat and trims history in whole exchanges.
 - Keeps retry, logging, `/healthz`, and graceful shutdown in the runtime.
+
+### Voice and images
+
+Adapters put inbound media in `UnifiedMessage.media`. With `STT_MODEL` set, voice is transcribed through `/audio/transcriptions`. With `VISION_MODEL` set, images are attached as data URLs and that model handles the turn. Without either setting, mimbot logs and skips the media; text still works.
+
+Outbound media uses the `generate_image` and `generate_tts` tools, enabled by `IMAGE_MODEL` and `TTS_MODEL`. QQ sends base64 OneBot segments; WeChat-family adapters send voice as a file.
+
+### Memory
+
+By default memory lives in `.mimbot-memory.json`, overridable with `MEMORY_FILE`, capped at 1000 entries. Recall ranks entries by keyword overlap and recency, takes the top `MEMORY_TOP_K`, and inserts them as one system message. Writes happen after a successful reply and contain the user message and assistant reply. Memory is isolated by `platform:senderId`; set `MEMORY_BACKEND=none` to disable it.
+
+Setting `MEMOS_BASE_URL` switches to MemOS REST. With `MEMOS_API_KEY`, mimbot uses the cloud endpoints `/search/memory` and `/add/message`. Without a key, it uses the self-hosted `/search` and `/add`, optionally scoped by `MEMOS_CUBE_ID`. Search and add failures are logged and do not interrupt the reply.
 
 ## Platforms
 
@@ -241,7 +279,7 @@ node --experimental-strip-types agent.ts
 
 The factory receives `platform` and `env` and returns an `IAdapter`. `ADAPTER_FILE` is resolved from the current working directory; when unset, `agent.ts` loads `adapter.ts` next to itself. A custom adapter can install its own SDK with npm; mimbot still has no runtime dependency.
 
-`IAdapter` requires `platform`, `start(onMsg)`, `send(chatId, text, replyTo?)`, and `stop()`, with optional `sendMedia(chatId, media, replyTo?)`. `onMsg` receives a `UnifiedMessage`: `platform`, `chatId`, `isGroup`, `senderId`, `senderName?`, `text`, `raw`, and `messageId`.
+`IAdapter` requires `platform`, `start(onMsg)`, `send(chatId, text, replyTo?)`, and `stop()`, with optional `sendMedia(chatId, media, replyTo?)`. `onMsg` receives a `UnifiedMessage`: `platform`, `chatId`, `isGroup`, `senderId`, `senderName?`, `text`, `raw`, `messageId`, and `media?`. Each media item is `{ kind, mimeType, data?, url? }`.
 
 ## Configuration
 
@@ -256,6 +294,16 @@ The factory receives `platform` and `env` and returns an `IAdapter`. `ADAPTER_FI
 | `LLM_MODEL` | Defaults to `deepseek-chat` |
 | `LLM_TIMEOUT_MS` | Request timeout in ms, defaults to `120000` |
 | `LLM_RETRIES` | Retry count, defaults to `3` |
+| `STT_MODEL` | Enables voice transcription; `STT_BASE_URL` and `STT_API_KEY` are optional |
+| `STT_TIMEOUT_MS` | Transcription timeout in ms, defaults to `120000` |
+| `VISION_MODEL` | Model used when a turn includes inbound images |
+| `MEMORY_BACKEND` | `local` (default), `memos`, or `none` |
+| `MEMORY_FILE` | Local memory file, defaults to `.mimbot-memory.json` |
+| `MEMORY_TOP_K` | Number of recalled memories, defaults to `5` |
+| `MEMOS_BASE_URL` | MemOS base URL; setting it enables MemOS |
+| `MEMOS_API_KEY` | MemOS Cloud key; without it the self-hosted API is used |
+| `MEMOS_CUBE_ID` | Self-hosted memory cube id |
+| `MEMOS_TIMEOUT_MS` | MemOS timeout in ms, defaults to `30000` |
 | `LOG_LEVEL` | `debug`, `info`, `warn`, `error` |
 | `LOG_FORMAT` | `json` emits single-line JSON logs |
 | `MAX_HISTORY_MESSAGES` | Per-chat history cap, defaults to `40` |

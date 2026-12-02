@@ -3,9 +3,11 @@ import { createServer } from 'node:http'
 import test from 'node:test'
 import { createRuntime, handleMessage, type IAdapter, type LLMMessage, type UnifiedMessage } from '../agent.ts'
 
+process.env.MEMORY_BACKEND = 'none'
+
 test('a real local flow runs incoming, LLM, http_get, and outgoing', async () => {
   const previousAllowPrivate = process.env.HTTP_GET_ALLOW_PRIVATE
-  process.env.HTTP_GET_ALLOW_PRIVATE = '1' // the fixture server is local by design
+  process.env.HTTP_GET_ALLOW_PRIVATE = '1'
   let toolRequested = false
   const toolServer = createServer((_req, res) => {
     toolRequested = true
