@@ -4,7 +4,7 @@
 
 **核心一个文件，平台一个文件，可外接任意 IM。**
 
-[![Node.js](https://img.shields.io/badge/node-%3E%3D22.6-brightgreen.svg)](https://nodejs.org/)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D24-brightgreen.svg)](https://nodejs.org/)
 [![Runtime deps](https://img.shields.io/badge/runtime%20deps-0-brightgreen.svg)](package.json)
 [![Platforms](https://img.shields.io/badge/platforms-4-blue.svg)](#平台)
 [![TypeScript](https://img.shields.io/badge/typecheck-TypeScript-3178C6.svg?logo=typescript)](https://www.typescriptlang.org/)
@@ -15,7 +15,7 @@ mimbot 是 IM agent。核心在 `agent.ts`，内置平台在 `adapter.ts`，没�
 
 ## 快速开始
 
-需要 Node.js 22.6 或更高版本。
+需要 Node.js 24 或更高版本。
 
 ```sh
 git clone https://github.com/PotatoZhou/mimBot.git
@@ -64,7 +64,7 @@ node --experimental-strip-types agent.ts
 
 ### 记忆
 
-默认用本地 JSON 文件 `.mimbot-memory.json`，可用 `MEMORY_FILE` 改路径，最多保留 1000 条。召回按关键词重合度加时间排序，取前 `MEMORY_TOP_K` 条，作为一条 system 消息插入历史。写入发生在成功回复之后，内容是用户消息和助手回复。记忆按 `platform:senderId` 隔离；设置 `MEMORY_BACKEND=none` 关闭。
+默认用本地 SQLite 数据库 `.mimbot-memory.sqlite`，可用 `MEMORY_FILE` 改路径，最多保留 1000 条。召回按关键词重合度加时间排序，取前 `MEMORY_TOP_K` 条，作为一条 system 消息插入历史。写入发生在成功回复之后，内容是用户消息和助手回复。记忆按 `platform:senderId` 隔离；设置 `MEMORY_BACKEND=none` 关闭。
 
 设置 `MEMOS_BASE_URL` 后改用 MemOS REST：有 `MEMOS_API_KEY` 时走云 API 的 `/search/memory` 和 `/add/message`，没有 key 时走自托管的 `/search` 和 `/add`，可用 `MEMOS_CUBE_ID` 指定 cube。搜索和写入失败只记日志，不影响回复。
 
@@ -134,7 +134,7 @@ node --experimental-strip-types agent.ts
 | `STT_TIMEOUT_MS` | 转写超时，默认 `120000` |
 | `VISION_MODEL` | 有入站图片时使用的模型 |
 | `MEMORY_BACKEND` | `local`（默认）、`memos` 或 `none` |
-| `MEMORY_FILE` | 本地记忆文件，默认 `.mimbot-memory.json` |
+| `MEMORY_FILE` | 本地记忆 SQLite 文件，默认 `.mimbot-memory.sqlite` |
 | `MEMORY_TOP_K` | 召回条数，默认 `5` |
 | `MEMOS_BASE_URL` | MemOS 地址；设置后启用 MemOS |
 | `MEMOS_API_KEY` | MemOS Cloud key；缺省走自托管接口 |
@@ -179,7 +179,7 @@ mimbot is an IM agent. The core is `agent.ts` and the bundled platforms are in `
 
 ## Quick start
 
-Requires Node.js 22.6 or newer.
+Requires Node.js 24 or newer.
 
 ```sh
 git clone https://github.com/PotatoZhou/mimBot.git
@@ -228,7 +228,7 @@ Outbound media uses the `generate_image` and `generate_tts` tools, enabled by `I
 
 ### Memory
 
-By default memory lives in `.mimbot-memory.json`, overridable with `MEMORY_FILE`, capped at 1000 entries. Recall ranks entries by keyword overlap and recency, takes the top `MEMORY_TOP_K`, and inserts them as one system message. Writes happen after a successful reply and contain the user message and assistant reply. Memory is isolated by `platform:senderId`; set `MEMORY_BACKEND=none` to disable it.
+By default memory lives in a SQLite database `.mimbot-memory.sqlite`, overridable with `MEMORY_FILE`, capped at 1000 entries. Recall ranks entries by keyword overlap and recency, takes the top `MEMORY_TOP_K`, and inserts them as one system message. Writes happen after a successful reply and contain the user message and assistant reply. Memory is isolated by `platform:senderId`; set `MEMORY_BACKEND=none` to disable it.
 
 Setting `MEMOS_BASE_URL` switches to MemOS REST. With `MEMOS_API_KEY`, mimbot uses the cloud endpoints `/search/memory` and `/add/message`. Without a key, it uses the self-hosted `/search` and `/add`, optionally scoped by `MEMOS_CUBE_ID`. Search and add failures are logged and do not interrupt the reply.
 
@@ -298,7 +298,7 @@ The factory receives `platform` and `env` and returns an `IAdapter`. `ADAPTER_FI
 | `STT_TIMEOUT_MS` | Transcription timeout in ms, defaults to `120000` |
 | `VISION_MODEL` | Model used when a turn includes inbound images |
 | `MEMORY_BACKEND` | `local` (default), `memos`, or `none` |
-| `MEMORY_FILE` | Local memory file, defaults to `.mimbot-memory.json` |
+| `MEMORY_FILE` | Local memory SQLite file, defaults to `.mimbot-memory.sqlite` |
 | `MEMORY_TOP_K` | Number of recalled memories, defaults to `5` |
 | `MEMOS_BASE_URL` | MemOS base URL; setting it enables MemOS |
 | `MEMOS_API_KEY` | MemOS Cloud key; without it the self-hosted API is used |

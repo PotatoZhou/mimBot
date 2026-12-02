@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process'
 import { createServer, type Server } from 'node:http'
 import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
+import { DatabaseSync } from 'node:sqlite'
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error'
 const LOG_LEVELS: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40 }
@@ -446,7 +447,7 @@ interface MemoryEntry {
 }
 
 const MEMORY_LIMIT = 1000
-let localMemoryCache: MemoryEntry[] | undefined
+let memoryDb: DatabaseSync | undefined
 
 function memoryEnabled(): boolean {
   return process.env.MEMORY_BACKEND !== 'none'
@@ -457,24 +458,40 @@ function memoryUser(msg: UnifiedMessage): string {
 }
 
 function memoryFile(): string {
-  return process.env.MEMORY_FILE ?? '.mimbot-memory.json'
+  return process.env.MEMORY_FILE ?? '.mimbot-memory.sqlite'
 }
 
 function memoryTopK(): number {
   return envInt('MEMORY_TOP_K', 5, 1, 50)
 }
 
-async function localMemory(): Promise<MemoryEntry[]> {
-  if (localMemoryCache) return localMemoryCache
+function openMemoryDb(): DatabaseSync | undefined {
+  if (memoryDb) return memoryDb
   try {
-    const data: unknown = JSON.parse(await readFile(memoryFile(), 'utf8'))
-    localMemoryCache = Array.isArray(data)
-      ? data.filter((item: any) => item && typeof item.text === 'string' && typeof item.user === 'string' && typeof item.at === 'number').slice(-MEMORY_LIMIT)
-      : []
-  } catch {
-    localMemoryCache = []
+    const db = new DatabaseSync(memoryFile())
+    db.exec('CREATE TABLE IF NOT EXISTS memories (id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL)')
+    memoryDb = db
+    return db
+  } catch (err) {
+    log('warn', 'memory database unavailable', { error: String(err instanceof Error ? err.message : err) })
+    return undefined
   }
-  return localMemoryCache
+}
+
+export function closeMemoryDb(): void {
+  memoryDb?.close()
+  memoryDb = undefined
+}
+
+async function localMemory(): Promise<MemoryEntry[]> {
+  const db = openMemoryDb()
+  if (!db) return []
+  try {
+    return db.prepare('SELECT user, text, at FROM memories ORDER BY at DESC LIMIT ?').all(MEMORY_LIMIT) as unknown as MemoryEntry[]
+  } catch (err) {
+    log('warn', 'memory read failed', { error: String(err instanceof Error ? err.message : err) })
+    return []
+  }
 }
 
 function recallLocal(user: string, query: string, topK: number, entries: MemoryEntry[]): string[] {
@@ -577,10 +594,12 @@ async function recordMemory(msg: UnifiedMessage, reply: string): Promise<void> {
       await memosAdd(config, user, conversation, msg.text, reply)
       return
     }
-    const entries = await localMemory()
-    entries.push({ user, text: msg.text, at: Date.now() }, { user, text: reply, at: Date.now() })
-    localMemoryCache = entries.slice(-MEMORY_LIMIT)
-    await writeFile(memoryFile(), JSON.stringify(localMemoryCache, null, 2))
+    const db = openMemoryDb()
+    if (!db) return
+    const insert = db.prepare('INSERT INTO memories (user, text, at) VALUES (?, ?, ?)')
+    insert.run(user, msg.text, Date.now())
+    insert.run(user, reply, Date.now())
+    db.exec(`DELETE FROM memories WHERE id NOT IN (SELECT id FROM memories ORDER BY id DESC LIMIT ${MEMORY_LIMIT})`)
   } catch (err) {
     log('warn', 'memory write failed', { error: String(err instanceof Error ? err.message : err) })
   }
@@ -1199,7 +1218,7 @@ Environment:
   STT_TIMEOUT_MS     Transcription timeout in ms (default 120000)
   VISION_MODEL       Model used for turns with inbound images
   MEMORY_BACKEND     local (default), memos, or none
-  MEMORY_FILE        Local memory JSON (default .mimbot-memory.json)
+  MEMORY_FILE        Local memory SQLite file (default .mimbot-memory.sqlite)
   MEMORY_TOP_K       Recalled memories (default 5)
   MEMOS_BASE_URL     MemOS base URL; enables MemOS when set
   MEMOS_API_KEY      MemOS Cloud key; without it the self-hosted API is used
@@ -1258,6 +1277,7 @@ export async function main(): Promise<void> {
       ...(healthz ? [() => closeServer(healthz)] : []),
       () => adapter.stop(),
       () => runtime.plugins.shutdownAll(),
+      async () => closeMemoryDb(),
     ])
     process.exit(failures ? 1 : 0)
   }

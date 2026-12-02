@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { createRuntime, handleMessage, type IAdapter, type UnifiedMessage } from '../agent.ts'
+import { closeMemoryDb, createRuntime, handleMessage, type IAdapter, type UnifiedMessage } from '../agent.ts'
 
 function message(media?: UnifiedMessage['media'], text = ''): UnifiedMessage {
   return {
@@ -117,7 +118,7 @@ test('inbound image is attached as a data URL and uses VISION_MODEL', async () =
 test('local memory recalls a previous turn for the same sender', async () => {
   const saved = saveEnv(envNames)
   const dir = await mkdtemp(join(tmpdir(), 'mimbot-memory-'))
-  const file = join(dir, 'memory.json')
+  const file = join(dir, 'memory.sqlite')
   const replies = ['first reply', 'second reply']
   const requests: any[] = []
   const { server, url } = await listen(async (req, res) => {
@@ -138,12 +139,15 @@ test('local memory recalls a previous turn for the same sender', async () => {
     await handleMessage(message(undefined, 'hello again'), adapter(), runtime)
     assert.equal(requests[1].messages[1].role, 'system')
     assert.match(requests[1].messages[1].content, /hello/)
-    const stored = JSON.parse(await readFile(file, 'utf8'))
-    assert.equal(stored.length, 4)
-    assert.equal(stored[0].user, 'qq:u1')
+    const db = new DatabaseSync(file)
+    const rows = db.prepare('SELECT user, text FROM memories ORDER BY id').all()
+    db.close()
+    assert.equal(rows.length, 4)
+    assert.equal(rows[0].user, 'qq:u1')
   } finally {
     await close(server)
     restoreEnv(saved)
+    closeMemoryDb()
     await rm(dir, { recursive: true, force: true })
   }
 })

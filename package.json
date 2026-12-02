@@ -6,7 +6,7 @@
   "description": "IM agent with a one-file core and swappable adapters",
   "license": "MIT",
   "engines": {
-    "node": ">=22.6.0"
+    "node": ">=24.0.0"
   },
   "scripts": {
     "start": "node --experimental-strip-types agent.ts",
