@@ -1,21 +1,12 @@
-<div align="center">
-
 # mimbot
 
-**核心一个文件，平台一个文件，可外接任意 IM。**
+一个用 Node 直接跑的 IM 机器人。核心逻辑在 `agent.ts`，内置平台的 adapter 在 `adapter.ts`。不用构建，运行时没有依赖；要接新平台，写一个外部 adapter 就行。
 
-[![Node.js](https://img.shields.io/badge/node-%3E%3D24-brightgreen.svg)](https://nodejs.org/)
-[![Runtime deps](https://img.shields.io/badge/runtime%20deps-0-brightgreen.svg)](package.json)
-[![Platforms](https://img.shields.io/badge/platforms-4-blue.svg)](#平台)
-[![TypeScript](https://img.shields.io/badge/typecheck-TypeScript-3178C6.svg?logo=typescript)](https://www.typescriptlang.org/)
-
-</div>
-
-mimbot 是 IM agent。核心在 `agent.ts`，内置平台在 `adapter.ts`，没有构建步骤和运行时依赖。它收发文本、语音和图片，调用 OpenAI 兼容模型，并保存长期记忆。
+adapter 把不同 IM 的消息统一成 `UnifiedMessage` 交给核心。核心调用 OpenAI 兼容模型生成回复，按发信人保存和召回记忆，并在模型需要时执行工具。文本、语音、图片都走这条链路。
 
 ## 快速开始
 
-需要 Node.js 24 或更高版本。
+需要 Node.js 24 或更新版本。以 QQ 为例，先准备一个 OneBot v11 协议端，让它以反向 WebSocket 连接 mimbot：
 
 ```sh
 git clone https://github.com/PotatoZhou/mimBot.git
@@ -26,17 +17,19 @@ export QQ_ACCESS_TOKEN="..."
 node --experimental-strip-types agent.ts
 ```
 
-不安装依赖也可以直接运行：
+`QQ_WS_HOST`、`QQ_WS_PORT`、`QQ_WS_PATH` 分别是监听地址、端口和路径，默认是 `127.0.0.1`、`8080`、`/onebot/v11/ws`。
+
+不想安装项目依赖，也可以直接用 tsx 跑：
 
 ```sh
 npx -y tsx agent.ts
 ```
 
-`PLATFORM` 默认是 `qq`。全部环境变量见 `node --experimental-strip-types agent.ts --help`。
+不设置 `PLATFORM` 时默认使用 `qq`。完整环境变量见 `node --experimental-strip-types agent.ts --help`。
 
 ### 本地模型
 
-mimbot 不下载模型，也不管理 Ollama。先自己运行 `ollama serve` 并拉取模型，例如 `ollama pull qwen2.5:1.5b`，然后把接口地址指向它：
+mimbot 不下载模型，也不管 Ollama。自己启动 `ollama serve` 并拉取模型后，把接口指过去：
 
 ```sh
 export LLM_BASE_URL=http://localhost:11434/v1
@@ -45,63 +38,48 @@ export LLM_MODEL=qwen2.5:1.5b
 node --experimental-strip-types agent.ts
 ```
 
-任何 OpenAI 兼容的 `/v1` 服务都可以这样接。
+任何 OpenAI 兼容的 `/v1` 接口都可以这样接。
 
-## 能做什么
+## 消息、媒体和记忆
 
-- 从 adapter 接收统一消息，把回复发回原会话。
-- 语音转写成文本，图片交给视觉模型；也能生成并发送图片和语音。
-- 按发信人保存长期记忆，每轮回复前召回相关记忆。
-- 让模型调用工具：联网搜索、HTTP GET、读写文件、白名单命令、主动发消息。
-- 同一会话的消息串行处理，聊天历史按完整问答裁剪。
-- 内置重试、日志、`/healthz` 健康检查和优雅退出。
+入站语音在设置 `STT_MODEL` 后通过 `/audio/transcriptions` 转成文本。入站图片在设置 `VISION_MODEL` 后以 data URL 随本轮消息进入视觉模型，本轮改用该模型回复。没设置时媒体只记日志并跳过，文本照常处理。
 
-### 语音和图片
+出站媒体由 `generate_image` 和 `generate_tts` 工具负责，分别用 `IMAGE_MODEL` 和 `TTS_MODEL` 开启。QQ 用 OneBot 的 base64 段发送；公众号、微信客服和企业微信的语音按文件发送。
 
-入站媒体由 adapter 放进 `UnifiedMessage.media`。设置 `STT_MODEL` 后，语音通过 `/audio/transcriptions` 转成文本；设置 `VISION_MODEL` 后，图片以 data URL 随本轮消息进入模型，本轮改用该模型。两者没设置时只记日志并跳过媒体，文本照常处理。
+默认记忆写在 `.mimbot-memory.sqlite`，最多保留 1000 条。召回按关键词重合度和时间排序，取 `MEMORY_TOP_K` 条作为一条 system 消息插进历史；成功回复后写入用户消息和助手回复，按 `platform:senderId` 隔离。`MEMORY_BACKEND=none` 关闭记忆。
 
-出站用 `generate_image` 和 `generate_tts` 工具，分别由 `IMAGE_MODEL` 和 `TTS_MODEL` 开启。QQ 用 OneBot 的 base64 段发送；微信系语音统一降级为文件。
+`MEMORY_BACKEND=memos`、`MEMOS_API_KEY` 或 `MEMOS_BASE_URL` 任一设置后改用 MemOS REST。带 key 时走云 API 的 `/search/memory` 和 `/add/message`；不带 key 时走自托管的 `/search` 和 `/add`，可用 `MEMOS_CUBE_ID` 指定 cube。搜索或写入失败只记日志，不打断回复。
 
-### 记忆
+同一会话的消息串行处理，历史按完整问答裁剪。重试、日志、`/healthz` 和优雅退出都在核心里。
 
-默认用本地 SQLite 数据库 `.mimbot-memory.sqlite`，可用 `MEMORY_FILE` 改路径，最多保留 1000 条。召回按关键词重合度加时间排序，取前 `MEMORY_TOP_K` 条，作为一条 system 消息插入历史。写入发生在成功回复之后，内容是用户消息和助手回复。记忆按 `platform:senderId` 隔离；设置 `MEMORY_BACKEND=none` 关闭。
-
-设置 `MEMOS_BASE_URL` 后改用 MemOS REST：有 `MEMOS_API_KEY` 时走云 API 的 `/search/memory` 和 `/add/message`，没有 key 时走自托管的 `/search` 和 `/add`，可用 `MEMOS_CUBE_ID` 指定 cube。搜索和写入失败只记日志，不影响回复。
+工具方面，`http_get` 可以直接用；`read_file` 需要 `READ_FILE_ROOTS`，`write_file` 需要 `WRITE_ROOTS`，`run_command` 需要 `COMMAND_ALLOWLIST`。`http_get` 访问私网地址还要显式设置 `HTTP_GET_ALLOW_PRIVATE=1`。
 
 ## 平台
 
-内置在 `adapter.ts` 的平台：`qq`、`wechat_mp`、`wechat_cs`、`wecom`。
+`adapter.ts` 内置四个平台：`qq`、`wechat_mp`、`wechat_cs`、`wecom`。
 
-QQ 使用外部 OneBot v11 协议端反向连接 mimbot，需要 `QQ_ACCESS_TOKEN`，可选 `QQ_WS_HOST`、`QQ_WS_PORT`、`QQ_WS_PATH`。
+QQ 监听一个 OneBot v11 反向 WebSocket 端点，需要 `QQ_ACCESS_TOKEN`。
 
-企业微信、公众号和微信客服使用 XML 回调，需要公网 HTTPS 反向代理；对应 `WECOM_*`、`WECHAT_MP_*`、`WECHAT_CS_*` 环境变量。回调监听地址由 `WEBHOOK_HOST`、`WEBHOOK_PORT`、`WEBHOOK_PATH` 控制。
+公众号、微信客服和企业微信使用 XML 回调，需要公网 HTTPS 反向代理。分别用 `WECHAT_MP_*`、`WECHAT_CS_*`、`WECOM_*` 配置。回调监听地址由 `WEBHOOK_HOST`、`WEBHOOK_PORT`、`WEBHOOK_PATH` 控制。
 
 ### 接入其他 IM
 
-不要改 `agent.ts`。写一个文件，默认导出工厂函数，再用 `ADAPTER_FILE` 指向它：
+不用改 `agent.ts`。写一个默认导出工厂函数的文件，再用 `ADAPTER_FILE` 指向它：
 
 ```ts
 import type { IAdapter, UnifiedMessage } from './agent.ts'
-
-let timer: NodeJS.Timeout | undefined
 
 export default function createAdapter(platform: string, env: NodeJS.ProcessEnv): IAdapter {
   return {
     platform,
     async start(onMsg) {
-      timer = setInterval(() => {
-        const msg: UnifiedMessage = {
-          platform, chatId: 'room', isGroup: true,
-          senderId: 'u1', text: 'hello', raw: {}, messageId: String(Date.now()),
-        }
-        void onMsg(msg)
-      }, 5000)
+      // 平台收到消息时构造 UnifiedMessage 并调用 onMsg(msg)
     },
-    async send(chatId, text) {
-      console.log(env.LOG_LEVEL, chatId, text)
+    async send(chatId, text, replyTo) {
+      // 用 env 里的凭证调用平台接口，把 text 发到 chatId
     },
     async stop() {
-      if (timer) clearInterval(timer)
+      // 断开连接，释放资源
     },
   }
 }
@@ -136,8 +114,8 @@ node --experimental-strip-types agent.ts
 | `MEMORY_BACKEND` | `local`（默认）、`memos` 或 `none` |
 | `MEMORY_FILE` | 本地记忆 SQLite 文件，默认 `.mimbot-memory.sqlite` |
 | `MEMORY_TOP_K` | 召回条数，默认 `5` |
-| `MEMOS_BASE_URL` | MemOS 地址；设置后启用 MemOS |
-| `MEMOS_API_KEY` | MemOS Cloud key；缺省走自托管接口 |
+| `MEMOS_BASE_URL` | MemOS 地址；不设置且带 key 时用云端默认地址 |
+| `MEMOS_API_KEY` | MemOS Cloud key；不带 key 时走自托管接口 |
 | `MEMOS_CUBE_ID` | 自托管 cube id |
 | `MEMOS_TIMEOUT_MS` | MemOS 超时，默认 `30000` |
 | `LOG_LEVEL` | `debug`、`info`、`warn`、`error` |
@@ -152,9 +130,15 @@ node --experimental-strip-types agent.ts
 | `COMMAND_ALLOWLIST` | 设置后启用 `run_command`，只允许列出的命令 |
 | `HTTP_GET_ALLOW_PRIVATE` | 设为 `1` 才允许 `http_get` 访问私网地址 |
 
-平台相关变量：`QQ_ACCESS_TOKEN`、`QQ_WS_HOST`、`QQ_WS_PORT`、`QQ_WS_PATH`、`WEBHOOK_HOST`、`WEBHOOK_PORT`、`WEBHOOK_PATH`、`WECOM_CALLBACK_TOKEN`、`WECOM_AES_KEY`、`WECOM_CORP_ID`、`WECOM_SECRET`、`WECOM_AGENT_ID`、`WECHAT_MP_CALLBACK_TOKEN`、`WECHAT_MP_AES_KEY`、`WECHAT_MP_APP_ID`、`WECHAT_MP_SECRET`、`WECHAT_CS_CALLBACK_TOKEN`、`WECHAT_CS_AES_KEY`、`WECHAT_CS_CORP_ID`、`WECHAT_CS_SECRET`、`WECHAT_CS_OPEN_KF_ID`。
+平台相关变量：
 
-## 测试
+- QQ：`QQ_ACCESS_TOKEN`、`QQ_WS_HOST`、`QQ_WS_PORT`、`QQ_WS_PATH`
+- 回调共用：`WEBHOOK_HOST`、`WEBHOOK_PORT`、`WEBHOOK_PATH`
+- 企业微信：`WECOM_CALLBACK_TOKEN`、`WECOM_AES_KEY`、`WECOM_CORP_ID`、`WECOM_SECRET`、`WECOM_AGENT_ID`
+- 公众号：`WECHAT_MP_CALLBACK_TOKEN`、`WECHAT_MP_AES_KEY`、`WECHAT_MP_APP_ID`、`WECHAT_MP_SECRET`
+- 微信客服：`WECHAT_CS_CALLBACK_TOKEN`、`WECHAT_CS_AES_KEY`、`WECHAT_CS_CORP_ID`、`WECHAT_CS_SECRET`、`WECHAT_CS_OPEN_KF_ID`
+
+## 检查
 
 ```sh
 npm test
@@ -166,167 +150,3 @@ npm run typecheck
 ## 授权
 
 MIT。见 `package.json`。
-
----
-
-<div align="center">
-
-**One core file, one adapter file, any IM via a custom adapter.**
-
-</div>
-
-mimbot is an IM agent. The core is `agent.ts` and the bundled platforms are in `adapter.ts`. There is no build step and no runtime dependency. It handles text, voice, and images, calls OpenAI-compatible models, and keeps long-term memory.
-
-## Quick start
-
-Requires Node.js 24 or newer.
-
-```sh
-git clone https://github.com/PotatoZhou/mimBot.git
-cd mimBot
-export LLM_API_KEY="..."
-export PLATFORM=qq
-export QQ_ACCESS_TOKEN="..."
-node --experimental-strip-types agent.ts
-```
-
-Without installing anything locally:
-
-```sh
-npx -y tsx agent.ts
-```
-
-`PLATFORM` defaults to `qq`. Run `node --experimental-strip-types agent.ts --help` for all environment variables.
-
-### Local models
-
-mimbot neither downloads models nor manages Ollama. Run `ollama serve` yourself, pull a model such as `ollama pull qwen2.5:1.5b`, and point the base URL at it:
-
-```sh
-export LLM_BASE_URL=http://localhost:11434/v1
-export LLM_API_KEY=ollama
-export LLM_MODEL=qwen2.5:1.5b
-node --experimental-strip-types agent.ts
-```
-
-Any OpenAI-compatible `/v1` endpoint works the same way.
-
-## What it does
-
-- Receives unified messages from adapters and replies in the same chat.
-- Transcribes voice to text, passes images to a vision model, and can generate and send both.
-- Keeps long-term memory per sender and recalls relevant entries before each reply.
-- Gives the model tools: web search, HTTP GET, file read/write, allowlisted commands, and proactive send.
-- Serializes messages per chat and trims history in whole exchanges.
-- Keeps retry, logging, `/healthz`, and graceful shutdown in the runtime.
-
-### Voice and images
-
-Adapters put inbound media in `UnifiedMessage.media`. With `STT_MODEL` set, voice is transcribed through `/audio/transcriptions`. With `VISION_MODEL` set, images are attached as data URLs and that model handles the turn. Without either setting, mimbot logs and skips the media; text still works.
-
-Outbound media uses the `generate_image` and `generate_tts` tools, enabled by `IMAGE_MODEL` and `TTS_MODEL`. QQ sends base64 OneBot segments; WeChat-family adapters send voice as a file.
-
-### Memory
-
-By default memory lives in a SQLite database `.mimbot-memory.sqlite`, overridable with `MEMORY_FILE`, capped at 1000 entries. Recall ranks entries by keyword overlap and recency, takes the top `MEMORY_TOP_K`, and inserts them as one system message. Writes happen after a successful reply and contain the user message and assistant reply. Memory is isolated by `platform:senderId`; set `MEMORY_BACKEND=none` to disable it.
-
-Setting `MEMOS_BASE_URL` switches to MemOS REST. With `MEMOS_API_KEY`, mimbot uses the cloud endpoints `/search/memory` and `/add/message`. Without a key, it uses the self-hosted `/search` and `/add`, optionally scoped by `MEMOS_CUBE_ID`. Search and add failures are logged and do not interrupt the reply.
-
-## Platforms
-
-Bundled in `adapter.ts`: `qq`, `wechat_mp`, `wechat_cs`, `wecom`.
-
-QQ connects to an external OneBot v11 endpoint in reverse WebSocket mode. It needs `QQ_ACCESS_TOKEN`; `QQ_WS_HOST`, `QQ_WS_PORT`, and `QQ_WS_PATH` are optional.
-
-WeCom, WeChat MP, and WeChat CS use XML callbacks and need a public HTTPS reverse proxy. Their settings are `WECOM_*`, `WECHAT_MP_*`, and `WECHAT_CS_*`. Callback listening is controlled by `WEBHOOK_HOST`, `WEBHOOK_PORT`, and `WEBHOOK_PATH`.
-
-### Other IMs
-
-Do not edit `agent.ts`. Write a file that default exports a factory, then point `ADAPTER_FILE` at it:
-
-```ts
-import type { IAdapter, UnifiedMessage } from './agent.ts'
-
-let timer: NodeJS.Timeout | undefined
-
-export default function createAdapter(platform: string, env: NodeJS.ProcessEnv): IAdapter {
-  return {
-    platform,
-    async start(onMsg) {
-      timer = setInterval(() => {
-        const msg: UnifiedMessage = {
-          platform, chatId: 'room', isGroup: true,
-          senderId: 'u1', text: 'hello', raw: {}, messageId: String(Date.now()),
-        }
-        void onMsg(msg)
-      }, 5000)
-    },
-    async send(chatId, text) {
-      console.log(env.LOG_LEVEL, chatId, text)
-    },
-    async stop() {
-      if (timer) clearInterval(timer)
-    },
-  }
-}
-```
-
-```sh
-export ADAPTER_FILE=/absolute/path/my-adapter.ts
-export PLATFORM=discord
-node --experimental-strip-types agent.ts
-```
-
-The factory receives `platform` and `env` and returns an `IAdapter`. `ADAPTER_FILE` is resolved from the current working directory; when unset, `agent.ts` loads `adapter.ts` next to itself. A custom adapter can install its own SDK with npm; mimbot still has no runtime dependency.
-
-`IAdapter` requires `platform`, `start(onMsg)`, `send(chatId, text, replyTo?)`, and `stop()`, with optional `sendMedia(chatId, media, replyTo?)`. `onMsg` receives a `UnifiedMessage`: `platform`, `chatId`, `isGroup`, `senderId`, `senderName?`, `text`, `raw`, `messageId`, and `media?`. Each media item is `{ kind, mimeType, data?, url? }`.
-
-## Configuration
-
-`.env` is loaded automatically; values can also be exported directly. Numeric settings are validated at startup.
-
-| Variable | Description |
-| --- | --- |
-| `PLATFORM` | Defaults to `qq`; custom adapters accept any name |
-| `ADAPTER_FILE` | Path to a custom adapter file |
-| `LLM_BASE_URL` | OpenAI-compatible base URL, defaults to `https://api.deepseek.com/v1` |
-| `LLM_API_KEY` | Required |
-| `LLM_MODEL` | Defaults to `deepseek-chat` |
-| `LLM_TIMEOUT_MS` | Request timeout in ms, defaults to `120000` |
-| `LLM_RETRIES` | Retry count, defaults to `3` |
-| `STT_MODEL` | Enables voice transcription; `STT_BASE_URL` and `STT_API_KEY` are optional |
-| `STT_TIMEOUT_MS` | Transcription timeout in ms, defaults to `120000` |
-| `VISION_MODEL` | Model used when a turn includes inbound images |
-| `MEMORY_BACKEND` | `local` (default), `memos`, or `none` |
-| `MEMORY_FILE` | Local memory SQLite file, defaults to `.mimbot-memory.sqlite` |
-| `MEMORY_TOP_K` | Number of recalled memories, defaults to `5` |
-| `MEMOS_BASE_URL` | MemOS base URL; setting it enables MemOS |
-| `MEMOS_API_KEY` | MemOS Cloud key; without it the self-hosted API is used |
-| `MEMOS_CUBE_ID` | Self-hosted memory cube id |
-| `MEMOS_TIMEOUT_MS` | MemOS timeout in ms, defaults to `30000` |
-| `LOG_LEVEL` | `debug`, `info`, `warn`, `error` |
-| `LOG_FORMAT` | `json` emits single-line JSON logs |
-| `MAX_HISTORY_MESSAGES` | Per-chat history cap, defaults to `40` |
-| `HEALTHZ_PORT` | Health port, defaults to `9090`; `0` disables |
-| `HEALTHZ_HOST` | Health bind address, defaults to `0.0.0.0` |
-| `IMAGE_MODEL` | Enables the `generate_image` tool when set |
-| `TTS_MODEL` | Enables the `generate_tts` tool when set |
-| `READ_FILE_ROOTS` | Allowed roots for `read_file`, separated by the OS path delimiter |
-| `WRITE_ROOTS` | Enables `write_file` inside these roots |
-| `COMMAND_ALLOWLIST` | Enables `run_command` for the listed commands |
-| `HTTP_GET_ALLOW_PRIVATE` | Set to `1` to allow private `http_get` targets |
-
-Platform variables: `QQ_ACCESS_TOKEN`, `QQ_WS_HOST`, `QQ_WS_PORT`, `QQ_WS_PATH`, `WEBHOOK_HOST`, `WEBHOOK_PORT`, `WEBHOOK_PATH`, `WECOM_CALLBACK_TOKEN`, `WECOM_AES_KEY`, `WECOM_CORP_ID`, `WECOM_SECRET`, `WECOM_AGENT_ID`, `WECHAT_MP_CALLBACK_TOKEN`, `WECHAT_MP_AES_KEY`, `WECHAT_MP_APP_ID`, `WECHAT_MP_SECRET`, `WECHAT_CS_CALLBACK_TOKEN`, `WECHAT_CS_AES_KEY`, `WECHAT_CS_CORP_ID`, `WECHAT_CS_SECRET`, `WECHAT_CS_OPEN_KF_ID`.
-
-## Tests
-
-```sh
-npm test
-npm run typecheck
-```
-
-Tests use local fixtures and need no real credentials or network access.
-
-## License
-
-MIT. See `package.json`.
