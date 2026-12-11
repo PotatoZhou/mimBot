@@ -1,4 +1,5 @@
 import { lstat, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
 import { isAbsolute, dirname, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawn } from 'node:child_process'
@@ -481,6 +482,35 @@ function openMemoryDb(): DatabaseSync | undefined {
 export function closeMemoryDb(): void {
   memoryDb?.close()
   memoryDb = undefined
+}
+
+export interface MemoryCommandResult {
+  entries: MemoryEntry[]
+  printed: string[]
+}
+
+// Read-only view of the local memory store for the `memories` CLI command.
+// Opens its own connection so it never disturbs a running agent, and always
+// closes it before returning.
+export function readMemories(sender?: string, limit = 20): MemoryCommandResult {
+  const file = memoryFile()
+  if (!existsSync(file)) return { entries: [], printed: [] }
+
+  const db = new DatabaseSync(file, { readOnly: true })
+  try {
+    const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories'").get()
+    if (!table) return { entries: [], printed: [] }
+
+    const rows = db.prepare('SELECT user, text, at FROM memories ORDER BY at DESC').all() as unknown as MemoryEntry[]
+    const matched = !sender ? rows : sender.includes(':')
+      ? rows.filter(entry => entry.user === sender)
+      : rows.filter(entry => entry.user.endsWith(`:${sender}`))
+    const entries = matched.slice(0, Math.max(0, limit))
+    const printed = entries.map(entry => `[${new Date(entry.at).toISOString()}] ${entry.user}: ${entry.text}`)
+    return { entries, printed }
+  } finally {
+    db.close()
+  }
 }
 
 async function localMemory(): Promise<MemoryEntry[]> {
@@ -1203,6 +1233,11 @@ const HELP = `mimbot — single-file IM agent with external adapters
 
 Usage: node --experimental-strip-types agent.ts
 
+Commands:
+  memories [sender]   Print the latest 20 memories. Sender can be a full
+                      platform:senderId key or a sender id. Read-only; does
+                      not start the agent.
+
 Environment:
   PLATFORM           qq (default), wechat_mp, wechat_cs, wecom, or any name your adapter handles
   ADAPTER_FILE       TS/JS file default exporting (platform, env) => IAdapter
@@ -1253,6 +1288,14 @@ export async function main(): Promise<void> {
     return
   }
   loadDotEnv()
+  const command = process.argv[2]
+  if (command === 'memories') {
+    const sender = process.argv[3]
+    const { printed } = readMemories(sender)
+    if (!printed.length) console.log('No memories found.')
+    else for (const line of printed) console.log(line)
+    return
+  }
   if (!process.env.LLM_API_KEY) throw new Error('LLM_API_KEY is required')
   const platform = process.env.PLATFORM ?? 'qq'
   const runtime = createRuntime({
